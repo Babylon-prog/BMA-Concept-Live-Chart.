@@ -1,0 +1,31 @@
+Build "BMA Live Chart", a mobile-first (Android) trading chart web app. Dark theme with emerald accents. Show all times in Africa/Lagos (WAT).
+
+Use the TradingView "lightweight-charts" library for a full-screen candlestick chart with pinch zoom and drag. Never invent or mock prices: if the backend is unreachable, show a clear red error banner instead.
+
+Backend base URL: put it in a Settings field (saved in localStorage), default https://YOUR-BACKEND-URL
+
+API:
+GET /api/symbols -> { symbols: [..], intervals: [..], defaults: {..} }
+GET /api/bma?symbol=BTCUSDT&interval=15m&regMode=HTF%20%2B%20Structure&swLen=5&needDiv=true&needVol=false&tpR=2&useOb=true&useAbs=false ->
+{ symbol, interval, htfInterval, volumeSource, serverTime,
+  candles: [{time (unix seconds UTC), open, high, low, close, volume}],
+  analysis: {
+    regime (1 bull, -1 bear, 0 neutral), trend,
+    grabs: [{t, price, dir (1 or -1), armed (bool)}],
+    mss: [{t, price, dir}],
+    fvgs: [{t0, top, bottom, dir, end (unix seconds or null)}],
+    trades: [{t, dir, entry, sl, tp, risk, wick, status ("open"|"tp"|"sl"|"wick"), exitT, exitPrice, r}],
+    state: {grabDir, mss, fvg, annihilate, htfBias, openTrade},
+    stats: {trades, closed, wins, winRate, netR} } }
+
+Behaviour:
+- Top bar: symbol dropdown (from /api/symbols), timeframe buttons (1m 5m 15m 30m 1h 4h 1d), a connection status dot, and a settings icon.
+- Poll /api/bma every 3 seconds (pause when the tab is hidden). First load sets all candles; later polls update the last candle and append new ones without resetting zoom.
+- Overlays on the chart (each can be toggled in Settings):
+  * TRAP markers: blue label "TRAP" at grabs with armed=true (small grey dot for armed=false), below the candle if dir=1, above if dir=-1.
+  * MSS markers: purple label "MSS".
+  * FVG zones: semi-transparent rectangles from t0 to end (or to the right edge if end is null), top to bottom; green if dir=1, red if dir=-1. Use a series primitive or canvas overlay synced to the chart scales. If that is too complex, draw top and bottom lines.
+  * Trades: arrow markers BUY (green, dir=1) and SELL (red, dir=-1) at entry time; exit markers "TP", "SL" or "WICK" at exitT. For the open trade draw horizontal price lines for entry (orange), SL (red) and TP (green), plus a shaded risk and reward zone.
+- BMA Checklist panel (bottom sheet on mobile, collapsible): Regime (BULLISH - buys only / BEARISH - sells only / NEUTRAL - wait), Trap (grabDir), Absorb, MSS, FVG, and a big verdict that says ANNIHILATE (green) when state.annihilate is true, otherwise WAIT (orange). Below it show stats: trades, win rate, net R, and the volumeSource text.
+- Settings drawer: backend URL, overlay toggles, and the strategy options sent as query params (regMode: "HTF + Structure" | "HTF only" | "Structure only", swing length 2-20, need CVD divergence, need volume spike, take profit R 2-10, use order block, use absorb zone).
+- Keep it fast and touch friendly: large tap targets, no horizontal scroll.
