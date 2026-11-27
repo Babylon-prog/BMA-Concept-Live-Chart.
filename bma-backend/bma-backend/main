@@ -1,0 +1,117 @@
+"""main.py - BMA live chart backend (FastAPI). Run: uvicorn main:app --host 0.0.0.0 --port 8000"""
+import calendar
+import os
+import time
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+
+from bma_engine import DEFAULTS, analyze, bias_series_for
+
+app = FastAPI(title="BMA Live Chart API")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+# name shown in the app -> (data provider, provider symbol)
+SYMBOLS = {
+    "BTCUSDT": ("binance", "BTCUSDT"), "ETHUSDT": ("binance", "ETHUSDT"), "ETCUSDT": ("binance", "ETCUSDT"),
+    "XAUUSD": ("twelvedata", "XAU/USD"), "EURUSD": ("twelvedata", "EUR/USD"), "GBPUSD": ("twelvedata", "GBP/USD"),
+    "GBPJPY": ("twelvedata", "GBP/JPY"), "GBPCAD": ("twelvedata", "GBP/CAD"), "EURJPY": ("twelvedata", "EUR/JPY"),
+}
+SEC = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
+TD_INT = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1day", "1w": "1week"}
+BINANCE_HOSTS = ["https://data-api.binance.vision", "https://api.binance.com"]
+TTL = {"binance": 2, "twelvedata": 25}  # seconds a response is reused (protects free API limits)
+_cache = {}
+
+
+def htf_of(interval):
+    """Regime timeframe, same auto-mapping as the Pine strategy."""
+    s = SEC[interval]
+    return "1h" if s <= 300 else "4h" if s <= 900 else "1d" if s <= 3600 else "1w"
+
+
+def parse_binance(rows):
+    return [{"t": int(k[0]) // 1000, "o": float(k[1]), "h": float(k[2]), "l": float(k[3]), "c": float(k[4]),
+             "v": float(k[5]), "tb": float(k[9])} for k in rows]  # k[9] = taker buy base volume (real order flow)
+
+
+def parse_td(rows):
+    out = []
+    for r in rows:
+        d = r["datetime"]
+        fmt = "%Y-%m-%d %H:%M:%S" if len(d) > 10 else "%Y-%m-%d"
+        out.append({"t": calendar.timegm(time.strptime(d[:19], fmt)), "o": float(r["open"]), "h": float(r["high"]),
+                    "l": float(r["low"]), "c": float(r["close"]), "v": float(r.get("volume") or 0), "tb": None})
+    return sorted(out, key=lambda x: x["t"])
+
+
+async def fetch(prov, sym, interval, limit):
+    async with httpx.AsyncClient(timeout=12) as cl:
+        if prov == "binance":
+            err = None
+            for host in BINANCE_HOSTS:
+                try:
+                    r = await cl.get(host + "/api/v3/klines", params={"symbol": sym, "interval": interval, "limit": limit})
+                    r.raise_for_status()
+                    return parse_binance(r.json())
+                except Exception as e:  # try the next host
+                    err = e
+            raise HTTPException(502, "Binance data error: " + str(err))
+        key = os.getenv("TWELVEDATA_KEY")
+        if not key:
+            raise HTTPException(400, "Set the TWELVEDATA_KEY environment variable to load forex / gold data")
+        r = await cl.get("https://api.twelvedata.com/time_series", params={
+            "symbol": sym, "interval": TD_INT[interval], "outputsize": limit, "timezone": "UTC", "apikey": key})
+        j = r.json()
+        if "values" not in j:
+            raise HTTPException(502, "Twelve Data: " + str(j.get("message", j)))
+        return parse_td(j["values"])
+
+
+async def cached(key, ttl, fn):
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    data = await fn()
+    _cache[key] = (time.time(), data)
+    return data
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/api/symbols")
+def symbols():
+    return {"symbols": list(SYMBOLS), "intervals": list(SEC), "defaults": DEFAULTS}
+
+
+@app.get("/api/bma")
+async def bma(symbol: str = "BTCUSDT", interval: str = "15m", limit: int = Query(500, ge=150, le=1000),
+              regMode: str = DEFAULTS["regMode"], swLen: int = Query(DEFAULTS["swLen"], ge=2, le=20),
+              needDiv: bool = True, needVol: bool = False, tpR: float = Query(2.0, ge=2.0, le=10.0),
+              useOb: bool = True, useAbs: bool = False):
+    if symbol not in SYMBOLS or interval not in SEC:
+        raise HTTPException(400, "Unknown symbol or interval")
+    prov, sym = SYMBOLS[symbol]
+    htf_i = htf_of(interval)
+    ltf = await cached((symbol, interval, limit), TTL[prov], lambda: fetch(prov, sym, interval, limit))
+    htf = await cached((symbol, htf_i), 60, lambda: fetch(prov, sym, htf_i, 300))
+    if len(ltf) < 100:
+        raise HTTPException(502, "Not enough candles returned by the data provider")
+    P = {"regMode": regMode, "swLen": swLen, "needDiv": needDiv, "needVol": needVol, "tpR": tpR, "useOb": useOb, "useAbs": useAbs}
+    closed = ltf[:-1]  # signals only on CLOSED candles; the forming candle is shown but never traded
+    bias = bias_series_for(closed, SEC[interval], htf, SEC[htf_i], P)
+    return {
+        "symbol": symbol, "interval": interval, "htfInterval": htf_i, "serverTime": int(time.time()),
+        "volumeSource": "exchange taker volume (real delta)" if ltf[0].get("tb") is not None else "estimated from candle shape",
+        "candles": [{"time": x["t"], "open": x["o"], "high": x["h"], "low": x["l"], "close": x["c"], "volume": x["v"]} for x in ltf],
+        "analysis": analyze(closed, bias, P),
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
